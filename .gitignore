@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+*.egg
+*.whl
+
+# NumPy / data files
+*.npz
+
+# Jupyter notebooks
+*.ipynb
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# Environment
+venv/
+.env/
+.venv/
+env/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Project-specific
+checkpoints/
