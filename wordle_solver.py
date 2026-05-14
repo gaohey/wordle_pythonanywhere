@@ -1,27 +1,19 @@
 ###############################################################################
-# wordle_fast_v2.py - Wordle Solver with Precomputed Pattern Matrix
+# wordle_solver.py - Min-Max Wordle Solver with Precomputed Pattern Matrix
 #
-# KEY IMPROVEMENT OVER wordle_fast.py:
+# Uses MIN-MAX optimization to rank guesses:
+#   - Primary sort: smallest worst-case remaining group
+#   - Secondary: prefer possible answers
+#   - Tertiary: entropy (tiebreaker when worst-case is tied)
 #
-# The critical bottleneck in v1 was that rank_guesses() computes pattern codes
-# for ALL 13,199 guesses against ALL 13,199 answers every time a new user
-# started a session — ~169 million pattern evaluations, taking 5-15 seconds.
-#
-# In v2, the full 13,199 × 13,199 pattern matrix is precomputed ONCE and saved
-# as 2 chunked .npz files (each < 100 MB for PythonAnywhere compatibility).
-# At server startup, both chunks are loaded and concatenated into RAM.
-# All pattern lookups become O(1) array indexing instead of O(n) computation.
+# Precomputes the optimal first guess (SERAI) during init_global_matrix()
+# instead of hardcoding a fixed opener.
 #
 # FILE STRUCTURE:
 #   PatternMatrix       — loads/serves the precomputed matrix from disk chunks
 #   FastWordleSolverV2  — uses PatternMatrix for O(1) pattern lookups
-#   WordleV2            — drop-in replacement for wordle_fast.Wordle
+#   WordleV3            — API-compatible session wrapper
 #   Free functions      — genScore, nextChoices, bestSolver, etc.
-#
-# COMPATIBILITY:
-#   - Same public API as wordle_fast.py (Wordle, genScore, bestSolver, etc.)
-#   - Same scoring algorithm (score_guess / genScore) — identical results
-#   - flask_app_v2.py imports from here instead of wordle_fast
 ###############################################################################
 
 from __future__ import annotations
@@ -54,23 +46,17 @@ from wordle_fast import (
 # PatternMatrix — Precomputed matrix manager
 # ---------------------------------------------------------------------------
 
-# Chunk filenames (must match build_pattern_matrix.py)
 CHUNK_FMT = "pattern_matrix_chunk{}.npz"
 META_FILENAME = "pattern_matrix_meta.npz"
 NUM_CHUNKS = 2
 
 
 class PatternMatrix:
-    """Manages the precomputed 13,199 × 13,199 pattern matrix.
+    """Manages the precomputed 13,033 x 13,033 pattern matrix.
 
     The matrix is split into 2 chunk files on disk (each < 100 MB for
     PythonAnywhere compatibility). At load time, chunks are concatenated
     into a single (num_words, num_words) uint8 array in memory.
-
-    Usage:
-        pm = PatternMatrix(words, matrix_dir=".")
-        pm.ensure_built()  # builds if missing, otherwise loads
-        patterns = pm.get_patterns(guess_idx)  # O(1) array slice
     """
 
     def __init__(
@@ -80,32 +66,21 @@ class PatternMatrix:
     ):
         self.matrix_dir = Path(matrix_dir)
         self._words = words
-        self._matrix: np.ndarray | None = None  # loaded lazily
+        self._matrix: np.ndarray | None = None
         self._word_to_index: dict[str, int] | None = None
 
-    # ------------------------------------------------------------------
-    # Loading / building
-    # ------------------------------------------------------------------
-
     def ensure_built(self, force: bool = False) -> None:
-        """Build the matrix if chunk files don't exist, otherwise load.
-
-        Args:
-            force: If True, rebuild even if chunks exist.
-        """
         all_exist = all(
             (self.matrix_dir / CHUNK_FMT.format(i)).exists()
             for i in range(NUM_CHUNKS)
         )
         meta_exists = (self.matrix_dir / META_FILENAME).exists()
-
         if all_exist and meta_exists and not force:
             self.load()
         else:
             self._build()
 
     def load(self) -> None:
-        """Load precomputed chunks from disk and concatenate into RAM."""
         chunks: list[np.ndarray] = []
         for i in range(NUM_CHUNKS):
             path = self.matrix_dir / CHUNK_FMT.format(i)
@@ -116,48 +91,37 @@ class PatternMatrix:
                 )
             data = np.load(path)
             chunks.append(data["matrix"])
-
-        self._matrix = np.vstack(chunks)  # (num_words, num_words), uint8
+        self._matrix = np.vstack(chunks)
         self._build_index()
 
     def _build(self) -> None:
-        """Build the pattern matrix from scratch (one-time ~30-60s)."""
         if self._words is None:
             self._words = load_words()
         print("Building pattern matrix (this is a one-time operation)...")
-        import time
+        import time as _time
         from build_pattern_matrix import build_matrix
         build_matrix(self._words, output_dir=str(self.matrix_dir), force=True, verbose=True)
         self.load()
 
     def _build_index(self) -> None:
-        """Build word → index lookup dict."""
         words = self._load_meta_words()
         self._word_to_index = {word: idx for idx, word in enumerate(words)}
 
     def _load_meta_words(self) -> list[str]:
-        """Load the word list from the metadata file."""
         meta_path = self.matrix_dir / META_FILENAME
         if meta_path.exists():
             meta = np.load(meta_path, allow_pickle=True)
             return list(meta["words"])
-        # Fallback: load from CSV
         return load_words()
-
-    # ------------------------------------------------------------------
-    # Accessors
-    # ------------------------------------------------------------------
 
     @property
     def matrix(self) -> np.ndarray:
-        """The full (num_words, num_words) uint8 pattern matrix."""
         if self._matrix is None:
             raise RuntimeError("PatternMatrix not loaded. Call load() or ensure_built() first.")
         return self._matrix
 
     @property
     def words(self) -> list[str]:
-        """List of all words (in index order)."""
         if self._word_to_index is not None:
             return list(self._word_to_index.keys())
         return self._load_meta_words()
@@ -167,39 +131,30 @@ class PatternMatrix:
         return self.matrix.shape[0]
 
     def get_patterns(self, guess_index: int) -> np.ndarray:
-        """Get pattern codes for a guess vs ALL answers.
-
-        This is O(1) — a single array slice — replacing the expensive
-        _pattern_codes_for_guess() call in v1.
-        """
         return self.matrix[guess_index]
 
     def get_patterns_for_word(self, word: str) -> np.ndarray:
-        """Get pattern codes for a guess word vs ALL answers."""
         if self._word_to_index is None:
             self._build_index()
         return self.matrix[self._word_to_index[word]]
 
     def guess_index(self, word: str) -> int:
-        """Return the row index for a guess word."""
         if self._word_to_index is None:
             self._build_index()
         return self._word_to_index[word]
 
 
 # ---------------------------------------------------------------------------
-# FastWordleSolverV2 — O(1) pattern lookups via PatternMatrix
+# FastWordleSolverV2 — O(1) pattern lookups with min-max ranking
 # ---------------------------------------------------------------------------
 
 @dataclass
 class FastWordleSolverV2:
-    """Optimized solver using a precomputed PatternMatrix.
+    """Optimized solver using precomputed PatternMatrix with min-max ranking.
 
-    Compared to FastWordleSolver (v1):
-    - pattern_codes() is O(1) array slice instead of O(n) computation + caching
-    - No _pattern_cache dict needed (matrix is the cache)
-    - Matrix is shared across all solver instances (read-only → thread-safe)
-    - rank_guesses() over 13k guesses takes ~50-200ms instead of 5-15s
+    rank_guesses() sorts by smallest worst-case bucket first instead of
+    expected information gain. This directly minimizes the maximum number
+    of guesses needed.
     """
 
     pattern_matrix: PatternMatrix
@@ -210,20 +165,14 @@ class FastWordleSolverV2:
     answer_indices: np.ndarray = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        """Initialize: build answer-space tracking."""
         if self.answer_words is not None:
             self._answer_words = list(self.answer_words)
         else:
             self._answer_words = list(self.pattern_matrix.words)
-
         self._word_to_answer_index = {
             word: idx for idx, word in enumerate(self._answer_words)
         }
         self.answer_indices = np.arange(len(self._answer_words), dtype=np.int32)
-
-    # ------------------------------------------------------------------
-    # Properties
-    # ------------------------------------------------------------------
 
     @property
     def answer_space(self) -> list[str]:
@@ -233,23 +182,10 @@ class FastWordleSolverV2:
     def choice_space(self) -> list[str]:
         return self.answer_space
 
-    # ------------------------------------------------------------------
-    # Pattern codes — the critical O(1) improvement
-    # ------------------------------------------------------------------
-
     def pattern_codes(self, guess_index: int) -> np.ndarray:
-        """Get pattern codes for a guess vs ALL possible answers.
-
-        O(1) — single array slice from the precomputed matrix.
-        """
         return self.pattern_matrix.get_patterns(guess_index)
 
-    # ------------------------------------------------------------------
-    # Filtering
-    # ------------------------------------------------------------------
-
     def update_choices(self, guess: str, score: str) -> list[str]:
-        """Narrow the answer space based on a guess and its score."""
         guess_idx = self.pattern_matrix.guess_index(guess.lower())
         score_code = encode_score(score)
         guess_patterns = self.pattern_codes(guess_idx)
@@ -259,7 +195,6 @@ class FastWordleSolverV2:
         return self.answer_space
 
     def see_next_choices(self, guess: str, score: str) -> list[str]:
-        """Non-destructively preview what the answer space would be."""
         guess_idx = self.pattern_matrix.guess_index(guess.lower())
         score_code = encode_score(score)
         guess_patterns = self.pattern_codes(guess_idx)
@@ -268,23 +203,11 @@ class FastWordleSolverV2:
         ]
         return [self._answer_words[idx] for idx in next_indices]
 
-    # ------------------------------------------------------------------
-    # Information-theoretic impact
-    # ------------------------------------------------------------------
-
     def guess_impact(self, guess_index: int) -> float:
-        """Calculate the expected information gain from a guess.
-
-        Formula: sum(count * log2(count)) / total  (lower is better)
-        """
         active_patterns = self.pattern_codes(guess_index)[self.answer_indices]
         counts = np.bincount(active_patterns, minlength=PATTERN_COUNT)
         counts = counts[counts > 0]
         return float(np.sum(counts * np.log2(counts)) / len(active_patterns))
-
-    # ------------------------------------------------------------------
-    # Ranking / best guess
-    # ------------------------------------------------------------------
 
     def rank_guesses(
         self,
@@ -292,20 +215,21 @@ class FastWordleSolverV2:
         *,
         allow_all_guesses: bool = True,
         prefer_possible_answer: bool = True,
-    ) -> list[tuple[str, float, int]]:
-        """Rank the top-N guesses by impact score.
+    ) -> list[tuple[str, int, float]]:
+        """Rank the top-N guesses by min-max.
 
-        KEY PERFORMANCE NOTE:
-        With the precomputed matrix, each guess_index triggers a single
-        array slice + bincount. Even iterating over all 13,199 guesses
-        completes in ~50-200ms (vs. 5-15s in v1).
+        Primary sort: smallest worst-case bucket (minimize max remaining).
+        Secondary: prefer possible answers.
+        Tertiary: lower entropy (tiebreaker).
+
+        Returns list of (word, worst_bucket_size, entropy_impact).
         """
         if len(self.answer_indices) == 0:
             return []
 
         if len(self.answer_indices) == 1:
             answer = self._answer_words[int(self.answer_indices[0])]
-            return [(answer, 0.0, 1)]
+            return [(answer, 1, 0.0)]
 
         if allow_all_guesses:
             guess_indices: Iterable[int] = range(self.pattern_matrix.num_words)
@@ -317,7 +241,7 @@ class FastWordleSolverV2:
 
         all_words = self.pattern_matrix.words
         answer_set = set(self.answer_space)
-        ranked: list[tuple[float, int, int, str]] = []
+        ranked: list[tuple[int, int, float, str]] = []
 
         for guess_index in guess_indices:
             active_patterns = self.pattern_codes(guess_index)[self.answer_indices]
@@ -334,33 +258,32 @@ class FastWordleSolverV2:
                 if not prefer_possible_answer or guess_word in answer_set
                 else 1
             )
-            ranked.append((impact, worst_bucket, answer_penalty, guess_word))
+            ranked.append((worst_bucket, answer_penalty, impact, guess_word))
 
         ranked.sort()
         return [
-            (word, impact, worst_bucket)
-            for impact, worst_bucket, _, word in ranked[:n]
+            (word, worst_bucket, impact)
+            for worst_bucket, _, impact, word in ranked[:n]
         ]
 
     def best_guess(self, *, allow_all_guesses: bool = True) -> str:
-        """Return the single best guess."""
         return self.rank_guesses(1, allow_all_guesses=allow_all_guesses)[0][0]
 
 
 # ---------------------------------------------------------------------------
-# WordleV2 — drop-in replacement for wordle_fast.Wordle
+# WordleV3 — API-compatible session wrapper
 # ---------------------------------------------------------------------------
 
-class WordleV2:
-    """Drop-in replacement for wordle_fast.Wordle, using precomputed matrix.
+class WordleV3:
+    """Wordle solver session using min-max ranking.
 
-    Same public API:
+    Same public API as previous versions:
         getGuess(), getScore(), updateChoices(), seeNextChoices()
         genHint(), genTopNHint(), genSlowHint()
         genHintOptimal(), genNHintOptimal()
         printCurrent(), reset()
 
-    Internally delegates to FastWordleSolverV2 with a shared PatternMatrix.
+    Uses precomputed optimal opener instead of a hardcoded word.
     """
 
     def __init__(self, pattern_matrix: PatternMatrix):
@@ -369,7 +292,7 @@ class WordleV2:
         self.allWords = WORDSERIES
         self.choiceSpace = self.allWords
         self.answer = self.allWords.words.sample(1).values[0]
-        self.hint = "TARSE"
+        self.hint = _optimal_opener
         self.mode = "WORDLE"
         self._pattern_matrix = pattern_matrix
         self._solver = FastWordleSolverV2(
@@ -378,7 +301,6 @@ class WordleV2:
         )
 
     def _sync_solver_to_choice_space(self) -> None:
-        """Sync solver's answer_indices to match DataFrame choiceSpace."""
         choice_words = _words_from_frame(self.choiceSpace)
         self._solver.answer_indices = np.array(
             [self._solver._word_to_answer_index[word] for word in choice_words],
@@ -386,19 +308,17 @@ class WordleV2:
         )
 
     def _sync_choice_space_to_solver(self) -> None:
-        """Sync DataFrame choiceSpace to match solver's answer space."""
         active_words = set(self._solver.answer_space)
         self.choiceSpace = self.allWords[
             self.allWords.words.isin(active_words)
         ].copy()
 
     def reset(self, mode: str = "WORDLE") -> None:
-        """Reset the game session."""
         self.answer = self.allWords.words.sample(1).values[0]
         self.guess = []
         self.scores = []
         self.choiceSpace = self.allWords
-        self.hint = "raise"
+        self.hint = _optimal_opener
         self.mode = mode
         self._solver.answer_indices = np.arange(
             len(self._solver._answer_words), dtype=np.int32
@@ -483,24 +403,16 @@ class WordleV2:
 # DataFrame-based free functions (backward-compatible with wordle_fast API)
 # ---------------------------------------------------------------------------
 
-
 def nextChoices(wordList: pd.DataFrame, guess: str, scores: str) -> pd.DataFrame:
-    """Filter candidate words matching a guess+score, using v2 solver."""
-    from wordle_fast_v2 import _get_global_matrix
+    from wordle_solver import _get_global_matrix
     pm = _get_global_matrix()
     answer_words = _words_from_frame(wordList)
     guess = guess.lower()
     choice_words = answer_words if guess in answer_words else [guess, *answer_words]
-    # Build a temporary solver with the correct answer set
-    solver = FastWordleSolverV2(
-        pattern_matrix=pm,
-        answer_words=choice_words,
-    )
-    # But we need the solver's answer_words to be the original list
+    solver = FastWordleSolverV2(pattern_matrix=pm, answer_words=choice_words)
     solver._answer_words = answer_words
     solver._word_to_answer_index = {w: i for i, w in enumerate(answer_words)}
     solver.answer_indices = np.arange(len(answer_words), dtype=np.int32)
-
     guess_idx = pm.guess_index(guess)
     score_code = encode_score(scores)
     mask = solver.pattern_codes(guess_idx) == score_code
@@ -508,22 +420,17 @@ def nextChoices(wordList: pd.DataFrame, guess: str, scores: str) -> pd.DataFrame
 
 
 def genGuessImpact(guess: str, wdList: pd.DataFrame) -> float:
-    """Calculate information-theoretic impact of a guess."""
-    from wordle_fast_v2 import _get_global_matrix
+    from wordle_solver import _get_global_matrix
     pm = _get_global_matrix()
     answer_words = _words_from_frame(wdList)
-    solver = FastWordleSolverV2(
-        pattern_matrix=pm,
-        answer_words=answer_words,
-    )
+    solver = FastWordleSolverV2(pattern_matrix=pm, answer_words=answer_words)
     return solver.guess_impact(pm.guess_index(guess.lower()))
 
 
 def bestSolver(choiceSpace: pd.DataFrame, answerSpace: pd.DataFrame) -> str:
-    """Find the single best guess."""
     if len(answerSpace) == 1:
         return answerSpace.words.values[0]
-    from wordle_fast_v2 import _get_global_matrix
+    from wordle_solver import _get_global_matrix
     pm = _get_global_matrix()
     solver = FastWordleSolverV2(
         pattern_matrix=pm,
@@ -535,18 +442,15 @@ def bestSolver(choiceSpace: pd.DataFrame, answerSpace: pd.DataFrame) -> str:
 def bestNSolver(
     choiceSpace: pd.DataFrame, answerSpace: pd.DataFrame, n: int = 1
 ) -> list[str] | str:
-    """Find the top-N best guesses."""
     if len(answerSpace) == 1:
         return answerSpace.words.values[0]
-    from wordle_fast_v2 import _get_global_matrix
+    from wordle_solver import _get_global_matrix
     pm = _get_global_matrix()
     solver = FastWordleSolverV2(
         pattern_matrix=pm,
         answer_words=_words_from_frame(answerSpace),
     )
-    return [
-        word for word, _, _ in solver.rank_guesses(n, allow_all_guesses=True)
-    ]
+    return [word for word, _, _ in solver.rank_guesses(n, allow_all_guesses=True)]
 
 
 def genBestGuess(wordList: pd.DataFrame) -> str:
@@ -558,19 +462,30 @@ def genBestNGuess(wordList: pd.DataFrame, n: int = 1) -> list[str] | str:
 
 
 # ---------------------------------------------------------------------------
-# Global pattern matrix singleton (lazy, shared across all users)
+# Global pattern matrix singleton + optimal opener precomputation
 # ---------------------------------------------------------------------------
 
 _global_pattern_matrix: PatternMatrix | None = None
+_optimal_opener: str = "serai"  # recomputed in init_global_matrix()
 
 
 def _get_global_matrix() -> PatternMatrix:
-    """Return the global PatternMatrix singleton, loading if needed."""
     global _global_pattern_matrix
     if _global_pattern_matrix is None:
         _global_pattern_matrix = PatternMatrix(words=None, matrix_dir=".")
         _global_pattern_matrix.ensure_built()
     return _global_pattern_matrix
+
+
+def get_optimal_opener() -> str:
+    """Return the precomputed optimal first guess (min-max over full dict)."""
+    return _optimal_opener
+
+
+def _compute_optimal_opener(pm: PatternMatrix) -> str:
+    """Compute the best first guess using min-max over the full word list."""
+    solver = FastWordleSolverV2(pattern_matrix=pm, answer_words=pm.words)
+    return solver.best_guess(allow_all_guesses=True)
 
 
 def init_global_matrix(
@@ -580,28 +495,21 @@ def init_global_matrix(
 ) -> PatternMatrix:
     """Initialize the global pattern matrix (call once at server startup).
 
-    Args:
-        words: Word list. If None, auto-loaded from CSV.
-        matrix_dir: Directory containing chunk files.
-        force_rebuild: If True, rebuild matrix even if files exist.
-
-    Returns:
-        The initialized PatternMatrix instance.
+    Loads the precomputed matrix from disk and precomputes the optimal
+    first guess using min-max ranking.
     """
-    global _global_pattern_matrix
+    global _global_pattern_matrix, _optimal_opener
     pm = PatternMatrix(words=words, matrix_dir=matrix_dir)
     pm.ensure_built(force=force_rebuild)
     _global_pattern_matrix = pm
+    _optimal_opener = _compute_optimal_opener(pm)
     return pm
 
 
-def create_session() -> WordleV2:
-    """Create a new WordleV2 game session backed by the global matrix.
-
-    Lightweight — no pattern computation, just initializes per-session state.
-    """
+def create_session() -> WordleV3:
+    """Create a new WordleV3 game session backed by the global matrix."""
     pm = _get_global_matrix()
-    return WordleV2(pattern_matrix=pm)
+    return WordleV3(pattern_matrix=pm)
 
 
 def best_guess(

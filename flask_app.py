@@ -1,404 +1,440 @@
+"""
+flask_app.py — Wordle Solver Telegram Bot & API
+
+Uses wordle_solver (min-max ranking) with a precomputed pattern matrix.
+The matrix is loaded ONCE at server startup and shared across all users.
+All hint requests are near-instant (< 200ms).
+
+USAGE:
+  Run directly:  python flask_app.py
+  Deploy to PythonAnywhere: configure as WSGI app pointing to app
+"""
+
+from __future__ import annotations
+
 from flask import Flask, request, jsonify
 import telepot
 import urllib3
-# from wordle import Wordle
-from wordle_fast import Wordle
 
+from wordle_solver import (
+    WordleV3,
+    init_global_matrix,
+    create_session,
+)
+
+# ---------------------------------------------------------------------------
+# Telegram bot configuration
+# ---------------------------------------------------------------------------
 
 proxy_url = "http://proxy.server:3128"
 telepot.api._pools = {
-    'default': urllib3.ProxyManager(proxy_url=proxy_url, num_pools=3, maxsize=15, retries=False, timeout=30),
+    'default': urllib3.ProxyManager(
+        proxy_url=proxy_url, num_pools=3, maxsize=15, retries=False, timeout=30
+    ),
 }
-telepot.api._onetime_pool_spec = (urllib3.ProxyManager, dict(proxy_url=proxy_url, num_pools=3, maxsize=15, retries=False, timeout=30))
+telepot.api._onetime_pool_spec = (
+    urllib3.ProxyManager,
+    dict(proxy_url=proxy_url, num_pools=3, maxsize=15, retries=False, timeout=30),
+)
 
 secret = "82d3e589-2199-4110-85e0-988f8a74f025"
 bot = telepot.Bot('6515575011:AAHT6_FaOdoM50dXgxXpnDebVzAIbeUPf9U')
 bot.deleteWebhook()
-
-bot.setWebhook("https://yianhe.pythonanywhere.com/{}".format(secret), max_connections=15)
+bot.setWebhook(
+    "https://yianhe.pythonanywhere.com/{}".format(secret), max_connections=15
+)
 
 app = Flask(__name__)
 
-user = {}
+# ---------------------------------------------------------------------------
+# Initialize the global pattern matrix ONCE at import time.
+# Loads precomputed matrix from disk and precomputes the optimal first guess
+# using min-max ranking. On first run, builds the matrix (~60-90s one-time).
+# Subsequent runs: loads from cached .npz chunks (~1-2s).
+# ---------------------------------------------------------------------------
+print("Initializing global pattern matrix (min-max)...")
+init_global_matrix()
+print("Pattern matrix ready.")
+
+# ---------------------------------------------------------------------------
+# Session management
+# ---------------------------------------------------------------------------
+
+user: dict[str, WordleV3] = {}
 SOLVER_MODE = "SOLVER"
 WORDLE_MODE = "WORDLE"
 
 
-class Chat():
-    def __init__(self, chatId) -> None:
+class Chat:
+    def __init__(self, chatId: int) -> None:
         self.id = chatId
 
 
-class Message():
-    def __init__(self, chatId, text ) -> None:
+class Message:
+    def __init__(self, chatId: int, text: str) -> None:
         self.chat = Chat(chatId)
         self.text = text
 
-def userChecker( message ):
 
-    return "user_{0}".format ( message.chat.id ) in user.keys()
-
-def genStatus( message ):
-
-    WordleSession = user[ "user_{0}".format ( message.chat.id ) ]
-
-    reply = ""
-    for oneOfGuess, oneOfScore in zip( WordleSession.guess, WordleSession.scores ):
-        reply = reply + " guess: " +  oneOfGuess.upper() + "\n" + "score: " + oneOfScore + "\n"
-
-    return reply
-
-def hello( message ):
-    bot.sendMessage( message.chat.id, "hi there" )
+def user_key(message: Message) -> str:
+    return "user_{}".format(message.chat.id)
 
 
-def newSession( message ):
+def userChecker(message: Message) -> bool:
+    return user_key(message) in user
 
-    if userChecker( message ):
 
-        WordleSession = user[ "user_{0}".format ( message.chat.id )]
-        WordleSession.reset()
-        # WordleSession._mode = "WORDLE"
+def genStatus(message: Message) -> str:
+    session = user[user_key(message)]
+    lines = []
+    for oneOfGuess, oneOfScore in zip(session.guess, session.scores):
+        lines.append(" guess: {}  score: {}".format(oneOfGuess.upper(), oneOfScore))
+    return "\n".join(lines)
 
+
+# ---------------------------------------------------------------------------
+# Command handlers
+# ---------------------------------------------------------------------------
+
+
+def hello(message: Message) -> None:
+    bot.sendMessage(message.chat.id, "hi there")
+
+
+def newSession(message: Message) -> None:
+    key = user_key(message)
+    if key in user:
+        user[key].reset()
     else:
-        user[ "user_{0}".format ( message.chat.id )] = Wordle()
+        user[key] = create_session()
+    bot.sendMessage(message.chat.id, "Enter a 5 letter word for guess: ")
 
-    # print( user[ "user_{0}".format ( message.chat.id )].answer )
-    bot.sendMessage( message.chat.id, "Enter a 5 letter word for guess: " )
 
-def start( message ):
+def start(message: Message) -> None:
+    user[user_key(message)] = create_session()
+    bot.sendMessage(
+        message.chat.id,
+        "Enter /wordle to start a game \n"
+        "Enter /hint to get a hint \n"
+        "use /solver to solve ",
+    )
 
-    user[ "user_{0}".format ( message.chat.id )] = Wordle()
 
-    bot.sendMessage( message.chat.id, "Enter /wordle to start a game \n Enter /hint to get a hint \n use /solver to solve " )
-
-def getHint( message ):
-
-    if not userChecker( message ):
-        bot.sendMessage( message.chat.id, "/wordle to start" )
+def getHint(message: Message) -> None:
+    if not userChecker(message):
+        bot.sendMessage(message.chat.id, "/wordle to start")
         return
 
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
+    session = user[user_key(message)]
+    currentHint = session.genHintOptimal()
+    bot.sendMessage(
+        message.chat.id,
+        "try: *{}*".format(currentHint.upper()),
+        parse_mode="Markdown",
+    )
 
-    currentHint = WordleSession.genHintOptimal()
 
-    bot.sendMessage( message.chat.id, "try: *{0}*".format( currentHint.upper()), parse_mode="Markdown" )
-
-def rollback( message ):
-
-    if not userChecker( message ):
+def rollback(message: Message) -> None:
+    if not userChecker(message):
         return
 
-
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-    if WordleSession.mode != SOLVER_MODE:
+    session = user[user_key(message)]
+    if session.mode != SOLVER_MODE:
         return
 
-    WordleSession.guess = WordleSession.guess[:-1]
-    WordleSession.scores = WordleSession.scores[:-1]
+    session.guess = session.guess[:-1]
+    session.scores = session.scores[:-1]
+    session.choiceSpace = session.allWords
 
-    WordleSession.choiceSpace = WordleSession.allWords
+    for guess, score in zip(session.guess, session.scores):
+        session.updateChoices(guess, score)
 
-    for guess, score in zip( WordleSession.guess, WordleSession.scores ):
-        WordleSession.updateChoices( guess, score )
+    reply = genStatus(message)
+    bot.sendMessage(
+        message.chat.id, "Here are your guesses and scores: \n" + reply
+    )
+    bot.sendMessage(message.chat.id, "Please enter a new guess: ")
 
 
-    reply = genStatus( message )
-    # print( user[ "user_{0}".format ( message.chat.id )].answer )
-    bot.sendMessage( message.chat.id, "Here are your guesses and scores: \n" +reply )
-    bot.sendMessage( message.chat.id, "Please eneter a new guess: "  )
-
-def solverStart( message ):
-
-    if not userChecker( message ):
-        user[ "user_{0}".format ( message.chat.id )] = Wordle()
-        user[ "user_{0}".format ( message.chat.id )].mode = SOLVER_MODE
+def solverStart(message: Message) -> None:
+    key = user_key(message)
+    if key not in user:
+        user[key] = create_session()
+        user[key].mode = SOLVER_MODE
     else:
-
-        WordleSession = user[ "user_{0}".format ( message.chat.id )]
-        WordleSession.reset( SOLVER_MODE )
-    bot.sendMessage( message.chat.id, "Ener the first 5 letter word guess you made: " )
-
-
-
-def reply_to_message_command(  message ):
+        user[key].reset(SOLVER_MODE)
+    bot.sendMessage(
+        message.chat.id, "Enter the first 5 letter word guess you made: "
+    )
 
 
-    if message.text =="/hello":
+# ---------------------------------------------------------------------------
+# Message routing
+# ---------------------------------------------------------------------------
+
+
+def reply_to_message_command(message: Message) -> None:
+    text = message.text
+    if text == "/hello":
         hello(message)
-    elif message.text == "/wordle":
-        newSession( message)
-    elif message.text == "/start":
+    elif text == "/wordle":
+        newSession(message)
+    elif text == "/start":
         start(message)
-    elif message.text =="/hint":
-        getHint( message )
-    elif message.text=="/rollback":
+    elif text == "/hint":
+        getHint(message)
+    elif text == "/rollback":
         rollback(message)
-    elif message.text =="/solver":
-        solverStart( message )
+    elif text == "/solver":
+        solverStart(message)
 
 
-def isFiveLetter( message ):
-
-    if not userChecker( message ):
+def isFiveLetter(message: Message) -> bool:
+    if not userChecker(message):
         return False
-
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-    letter = message.text.lower()
-
-    return letter in WordleSession.allWords.values
+    session = user[user_key(message)]
+    return message.text.lower() in session.allWords.values
 
 
-def getGuess(message):
-
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
+def getGuess(message: Message) -> None:
+    session = user[user_key(message)]
     guess = message.text.lower()
-    WordleSession.getGuess( guess )
+    session.getGuess(guess)
 
-
-    mode = WordleSession.mode
-    ## if Solver we need score
-
-    if mode == SOLVER_MODE :
-
-        if len( WordleSession.choiceSpace ) ==1:
-
-            bot.sendMessage( message.chat.id, "Use /rollback if *{0}* was not ur answer, or /solver or /wordle for a new session".format( WordleSession.hint.upper() ), parse_mode="Markdown"  )
+    if session.mode == SOLVER_MODE:
+        if len(session.choiceSpace) == 1:
+            bot.sendMessage(
+                message.chat.id,
+                "Use /rollback if *{}* was not ur answer, "
+                "or /solver or /wordle for a new session".format(
+                    session.hint.upper()
+                ),
+                parse_mode="Markdown",
+            )
             return
 
-        bot.sendMessage( message.chat.id, "Please provide the score from Wordle for *{0}*: ".format( guess.upper()), parse_mode= "Markdown" )
-
+        bot.sendMessage(
+            message.chat.id,
+            "Please provide the score from Wordle for *{}*: ".format(
+                guess.upper()
+            ),
+            parse_mode="Markdown",
+        )
     else:
-
-        # print( WordleSession.guess[-1], WordleSession.answer)
-        newScore = WordleSession.getScore( WordleSession.guess[-1] )
-
-        if newScore =="22222":
+        newScore = session.getScore(session.guess[-1])
+        if newScore == "22222":
             reply = "you Win. Session Ended"
-
-            WordleSession.reset()
+            session.reset()
         else:
-            WordleSession.updateChoices( WordleSession.guess[-1], WordleSession.scores[-1] )
+            session.updateChoices(session.guess[-1], session.scores[-1])
+            reply = genStatus(message)
 
-            reply = genStatus( message )
-
-        bot.sendMessage( message.chat.id, reply )
+        bot.sendMessage(message.chat.id, reply)
 
 
-def notFiveLetter( message ):
-
-    if not userChecker( message ):
+def notFiveLetter(message: Message) -> bool:
+    if not userChecker(message):
         return False
+    session = user[user_key(message)]
 
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-    if len( WordleSession.guess ) > len( WordleSession.scores ):
+    if len(session.guess) > len(session.scores):
         return False
-
-    if ( WordleSession.mode == SOLVER_MODE ) and ( len( WordleSession.choiceSpace ) ==1 ):
+    if session.mode == SOLVER_MODE and len(session.choiceSpace) == 1:
         return False
+    if "/" in message.text:
+        return False
+    return not isFiveLetter(message)
 
+
+def askUserForFiveLetter(message: Message) -> None:
+    bot.sendMessage(message.chat.id, "please enter a proper five letter word")
+
+
+def isValidScore(message: Message) -> bool:
+    if not userChecker(message):
+        return False
     if "/" in message.text:
         return False
 
-
-    return not isFiveLetter( message )
-
-def askUserForFiveLetter(message):
-
-    bot.sendMessage( message.chat.id, "please enter a proper five letter word" )
-
-
-def isValidScore( message ):
-
-    if not userChecker( message ):
+    session = user[user_key(message)]
+    if len(session.choiceSpace) == 1:
         return False
-
-    if "/" in message.text:
+    if not session.guess:
         return False
-
-
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-    if len( WordleSession.choiceSpace ) == 1:
-        return False
-
-
-    if WordleSession.guess == []:
-        return False
-
-    if WordleSession.mode != SOLVER_MODE:
+    if session.mode != SOLVER_MODE:
         return False
 
     score = message.text
+    return score.isdigit() and len(score) == 5
 
-    if score.isdigit():
-        return len( score ) == 5
-    else:
-        return False
 
-def updateScore(message):
-
+def updateScore(message: Message) -> None:
     score = message.text
+    session = user[user_key(message)]
 
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-
-    if len( WordleSession.choiceSpace ) ==1:
-
-        bot.sendMessage( message.chat.id, "Use /rollback if *{0}* was not ur answer, or /solver or /wordle for a new session".format( WordleSession.hint.upper() ) , parse_mode="Markdown" )
+    if len(session.choiceSpace) == 1:
+        bot.sendMessage(
+            message.chat.id,
+            "Use /rollback if *{}* was not ur answer, "
+            "or /solver or /wordle for a new session".format(
+                session.hint.upper()
+            ),
+            parse_mode="Markdown",
+        )
         return
 
+    session.scores.append(score)
 
-    WordleSession.scores.append( score )
+    if len(session.scores) == len(session.guess) + 1:
+        session.getGuess(session.hint)
 
-    if len( WordleSession.scores ) == len( WordleSession.guess )+1:
-        WordleSession.getGuess( WordleSession.hint )
+    assert len(session.scores) == len(session.guess)
 
-    assert len( WordleSession.scores ) == len( WordleSession.guess )
+    nextChoices = session.seeNextChoices(session.guess[-1], score)
 
-    nextChoices = WordleSession.seeNextChoices( WordleSession.guess[-1], score  )
-
-    if len( nextChoices ) == 0:
-        bot.sendMessage( message.chat.id, "Very likely you made a typo for score or guess, please check" )
-        bot.sendMessage( message.chat.id, "Use /rollback to rollback a guess, below are your current guesses and scores" )
-        bot.sendMessage( message.chat.id, ""+ genStatus( message ) )
-        bot.sendMessage( message.chat.id, "Or the answer is missing from our dictionary... :( " )
-
+    if len(nextChoices) == 0:
+        bot.sendMessage(
+            message.chat.id,
+            "Very likely you made a typo for score or guess, please check",
+        )
+        bot.sendMessage(
+            message.chat.id,
+            "Use /rollback to rollback a guess, below are your current guesses and scores",
+        )
+        bot.sendMessage(message.chat.id, "" + genStatus(message))
+        bot.sendMessage(
+            message.chat.id,
+            "Or the answer is missing from our dictionary... :( ",
+        )
         return
 
+    session.updateChoices(session.guess[-1], score)
+    hint = session.genHintOptimal().upper()
 
-    WordleSession.updateChoices( WordleSession.guess[-1], score )
-
-    hint = WordleSession.genHintOptimal().upper()
-
-    if len( WordleSession.choiceSpace ) == 1:
-        bot.sendMessage( message.chat.id, "Answer is: *{0}*".format( hint), parse_mode="Markdown" )
-        bot.sendMessage( message.chat.id, "Use /rollback to rollback a guess, if you think you made a typo" )
-        bot.sendMessage( message.chat.id, ""+ genStatus( message ) )
+    if len(session.choiceSpace) == 1:
+        bot.sendMessage(
+            message.chat.id,
+            "Answer is: *{}*".format(hint),
+            parse_mode="Markdown",
+        )
+        bot.sendMessage(
+            message.chat.id,
+            "Use /rollback to rollback a guess, if you think you made a typo",
+        )
+        bot.sendMessage(message.chat.id, "" + genStatus(message))
         return
 
-    bot.sendMessage( message.chat.id, "try: *{0}*".format( hint.upper() ) , parse_mode="Markdown" )
-    bot.sendMessage( message.chat.id, "Please provide the score for *{0}* or enter the word you actually tried: ".format( hint.upper() ) , parse_mode="Markdown")
+    bot.sendMessage(
+        message.chat.id,
+        "try: *{}*".format(hint.upper()),
+        parse_mode="Markdown",
+    )
+    bot.sendMessage(
+        message.chat.id,
+        "Please provide the score for *{}* or enter the word you actually tried: ".format(
+            hint.upper()
+        ),
+        parse_mode="Markdown",
+    )
 
 
-def isNOTValidScore( message ):
-
-    if not userChecker( message ):
+def isNOTValidScore(message: Message) -> bool:
+    if not userChecker(message):
         return False
-
     if "/" in message.text:
         return False
 
-    WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-        # WordleSession = user[ "user_{0}".format ( message.chat.id )]
-
-    if len( WordleSession.choiceSpace ) ==1 :
-
+    session = user[user_key(message)]
+    if len(session.choiceSpace) == 1:
         return False
-
-    if WordleSession.guess == []:
+    if not session.guess:
         return False
-    if WordleSession.mode != SOLVER_MODE:
+    if session.mode != SOLVER_MODE:
         return False
+    return not isValidScore(message)
 
-    return not( isValidScore(message) )
 
-def notGoodScore(message):
-    bot.sendMessage( message.chat.id, "Enter a five digit score")
+def notGoodScore(message: Message) -> None:
+    bot.sendMessage(message.chat.id, "Enter a five digit score")
 
-def reply_to_message( message ):
 
-    if not userChecker( message ):
+def reply_to_message(message: Message) -> None:
+    if not userChecker(message):
         return
 
     if isFiveLetter(message):
-        getGuess( message )
-    elif isValidScore( message):
-        updateScore( message )
-
+        getGuess(message)
+    elif isValidScore(message):
+        updateScore(message)
     elif notFiveLetter(message):
-        askUserForFiveLetter( message )
-    elif isNOTValidScore( message):
-        notGoodScore( message )
+        askUserForFiveLetter(message)
+    elif isNOTValidScore(message):
+        notGoodScore(message)
 
 
+# ---------------------------------------------------------------------------
+# Flask routes
+# ---------------------------------------------------------------------------
 
 
 @app.route('/')
 def index():
-#    print('Request for index page received')
-   return "<h> hi, this is my Telegram Wordle solver bot and API for the Chrome Extension !<h>"
+    return "<h1>hi, this is my Telegram Wordle solver bot and API for the Chrome Extension!</h1>"
+
 
 @app.route("/get-hint/<guessAndScore>")
-def genhint( guessAndScore ):
+def genhint(guessAndScore: str):
+    gSDict = {i[:5]: i[5:] for i in guessAndScore.split("-")}
 
-    gSDict = { i[:5]: i[5:] for i in guessAndScore.split("-") }
-
-    wordleSession = Wordle()
+    session = create_session()
 
     for guess, score in gSDict.items():
-        wordleSession.getGuess( guess )
-        wordleSession.getScore( score )
+        session.getGuess(guess)
+        session.getScore(score)
+        session.updateChoices(guess, score)
 
-        wordleSession.updateChoices( guess, score )
-
-    if len ( wordleSession.choiceSpace ) > 0:
-        hint = wordleSession.genHintOptimal()
+    if len(session.choiceSpace) > 0:
+        hint = session.genHintOptimal()
     else:
-        nextHint = {
-        "hint" : "sth is wrong; either typo or the word doesn exist",
-        }
-        return jsonify( nextHint ), 300
+        return jsonify({
+            "hint": "sth is wrong; either typo or the word doesn exist",
+        }), 300
 
+    return jsonify({
+        "hint": hint,
+        "possible_choices": len(session.choiceSpace),
+        "guess_and_score": gSDict,
+    }), 200
 
-    nextHint = {
-        "hint" : hint,
-        "possible_choices" : len( wordleSession.choiceSpace ),
-        "guess_and_score": gSDict
-    }
-
-
-    return jsonify( nextHint ), 200
 
 @app.route("/get-hint-multi/<guessAndScore>")
-def genNhint( guessAndScore ):
+def genNhint(guessAndScore: str):
+    gSDict = {i[:5]: i[5:] for i in guessAndScore.split("-")}
 
-    gSDict = { i[:5]: i[5:] for i in guessAndScore.split("-") }
-
-    wordleSession = Wordle()
-
+    session = create_session()
     guess_progress = []
 
     for guess, score in gSDict.items():
-        wordleSession.getGuess( guess )
-        wordleSession.getScore( score )
+        session.getGuess(guess)
+        session.getScore(score)
+        session.updateChoices(guess, score)
+        guess_progress.append(len(session.choiceSpace))
 
-        wordleSession.updateChoices( guess, score )
-
-        guess_progress.append( len( wordleSession.choiceSpace ) )
-    if len ( wordleSession.choiceSpace ) > 0:
-        hint = wordleSession.genNHintOptimal( n=5 )
+    if len(session.choiceSpace) > 0:
+        hint = session.genNHintOptimal(n=5)
     else:
-        nextHint = {
-        "hint" : "sth is wrong; either typo or the word doesn exist",
-        }
-        return jsonify( nextHint ), 300
+        return jsonify({
+            "hint": "sth is wrong; either typo or the word doesn exist",
+        }), 300
 
-
-    nextHint = {
-        "hint" : hint[0],
-        "possible_choices" : len( wordleSession.choiceSpace ),
+    return jsonify({
+        "hint": hint[0],
+        "possible_choices": len(session.choiceSpace),
         "guess_and_score": gSDict,
-        'top_hints': hint,
-        'progress_tracker': guess_progress
-    }
+        "top_hints": hint,
+        "progress_tracker": guess_progress,
+    }), 200
 
-
-    return jsonify( nextHint ), 200
 
 @app.route('/{}'.format(secret), methods=["POST"])
 def telegram_webhook():
@@ -406,18 +442,24 @@ def telegram_webhook():
     if "message" in update:
         chat_id = update["message"]["chat"]["id"]
         if "text" in update["message"]:
-
             text = update["message"]["text"]
-
             message = Message(chat_id, text)
 
             if text[0] == "/":
-                reply_to_message_command( message )
+                reply_to_message_command(message)
             else:
-                reply_to_message( message )
-
-
-            # bot.sendMessage(chat_id, "From the web: you said '{}'".format(text))
+                reply_to_message(message)
         else:
-            bot.sendMessage(chat_id, "From the web: sorry, I didn't understand that kind of message")
+            bot.sendMessage(
+                chat_id,
+                "From the web: sorry, I didn't understand that kind of message",
+            )
     return "OK"
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=False)
