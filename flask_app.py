@@ -12,6 +12,9 @@ USAGE:
 
 from __future__ import annotations
 
+import sys
+import traceback
+
 from flask import Flask, request, jsonify
 import telepot
 import urllib3
@@ -39,10 +42,14 @@ telepot.api._onetime_pool_spec = (
 
 secret = "82d3e589-2199-4110-85e0-988f8a74f025"
 bot = telepot.Bot('6515575011:AAHT6_FaOdoM50dXgxXpnDebVzAIbeUPf9U')
-bot.deleteWebhook()
-bot.setWebhook(
-    "https://yianhe.pythonanywhere.com/{}".format(secret), max_connections=15
-)
+try:
+    bot.deleteWebhook()
+    bot.setWebhook(
+        "https://yianhe.pythonanywhere.com/{}".format(secret), max_connections=15
+    )
+except Exception:
+    print("WARNING: Telegram webhook setup failed (proxy down?):", file=sys.stderr)
+    traceback.print_exc(file=sys.stderr)
 
 app = Flask(__name__)
 
