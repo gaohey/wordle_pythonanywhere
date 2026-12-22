@@ -24,14 +24,16 @@ LIVE_API = "https://yianhe.pythonanywhere.com/get-hint-multi/"
 
 
 @lru_cache(maxsize=None)
-def live_hint(history: tuple) -> str:
+def live_hint(history: tuple) -> tuple[str, int]:
+    """Returns (next guess, words still possible)."""
     query = "-".join(g + s for g, s in history)
     with urllib.request.urlopen(LIVE_API + query, timeout=60) as response:
-        return json.load(response)["hint"]
+        reply = json.load(response)
+    return reply["hint"], reply["possible_choices"]
 
 
 @lru_cache(maxsize=None)
-def local_hint(history: tuple) -> str:
+def local_hint(history: tuple) -> tuple[str, int]:
     from wordle_solver import create_session
 
     session = create_session()
@@ -41,24 +43,37 @@ def local_hint(history: tuple) -> str:
         session.updateChoices(guess, score)
     if not len(session.choiceSpace):
         raise LookupError("answer is not in the dictionary")
-    return session.genNHintOptimal()[0]
+    return session.genNHintOptimal()[0], len(session.choiceSpace)
 
 
-def play(answer: str, opener: str, hint) -> tuple[list[str], str]:
-    """Returns (guesses, problem); problem is "" for a win."""
-    history = ()
-    guess = opener
+def share_grid(history: tuple, remaining: list[int]) -> str:
+    """Same layout as the add-in's share button: tiles, then words left."""
+    tiles = str.maketrans("012", "⬜🟨🟩")
+    return "\n".join(
+        f"{score.translate(tiles)} ({left}) {guess.upper()}"
+        for (guess, score), left in zip(history, remaining)
+    )
+
+
+def play(answer: str, opener: str, hint) -> tuple[list[str], str, str]:
+    """Returns (guesses, problem, share grid); problem is "" for a win."""
+    history, remaining = (), []
+    guess, problem = opener, ""
     try:
         while True:
             score = genScore(guess, answer)
             history += ((guess, score),)
             if score == "22222":
-                return [g for g, _ in history], ""
+                remaining.append(1)
+                break
+            guess, left = hint(history)
+            remaining.append(left)
             if len(history) == 6:
-                return [g for g, _ in history], "out of guesses"
-            guess = hint(history)
+                problem = "out of guesses"
+                break
     except Exception as error:
-        return [g for g, _ in history], repr(error)
+        problem = repr(error)
+    return [g for g, _ in history], problem, share_grid(history, remaining)
 
 
 def play_all(job):
@@ -73,6 +88,7 @@ if __name__ == "__main__":
     parser.add_argument("--live", action="store_true", help="use the deployed API")
     parser.add_argument("--since", default="", help="first date, YYYY-MM-DD")
     parser.add_argument("--verbose", action="store_true", help="print every game")
+    parser.add_argument("--share", action="store_true", help="add tile grids to printed games")
     args = parser.parse_args()
 
     games = []
@@ -87,12 +103,14 @@ if __name__ == "__main__":
     lost = 0
     with Pool(len(OPENERS)) as pool:
         for opener, results in pool.imap(play_all, [(o, games, args.live) for o in OPENERS]):
-            wins = Counter(len(g) for _, _, g, problem in results if not problem)
+            wins = Counter(len(g) for _, _, g, problem, _ in results if not problem)
             losses = [r for r in results if r[3]]
             lost += len(losses)
             average = sum(n * c for n, c in wins.items()) / max(sum(wins.values()), 1)
             print(f"{opener}: won {sum(wins.values())}/{len(results)}, "
                   f"average {average:.2f}, by guesses {dict(sorted(wins.items()))}")
-            for date, answer, guesses, problem in results if args.verbose else losses:
+            for date, answer, guesses, problem, grid in results if args.verbose else losses:
                 print(f"  {date} {answer}: {' '.join(guesses)} {problem and '<- ' + problem}")
+                if args.share:
+                    print(grid)
     sys.exit(1 if lost else 0)
