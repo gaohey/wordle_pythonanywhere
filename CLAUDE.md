@@ -17,8 +17,8 @@ python flask_app.py
 # Full solver test (all 13,033 words as answers)
 python test_all_words_solve.py
 
-# Weighted vs unweighted comparison benchmark
-python benchmark_weighted.py
+# Replay real NYT answers (add --live to test the deployed API)
+python replay_history.py answers.txt
 ```
 
 Dependencies: `flask numpy pandas telepot urllib3`
@@ -32,7 +32,7 @@ This is a Wordle solver with a Telegram bot and REST API, deployed on PythonAnyw
 | File | Role |
 |---|---|
 | `wordle_fast.py` | Core engine — vectorized NumPy scoring, pattern encoding, index-based filtering |
-| `wordle_solver.py` | Min-max solver — precomputed pattern matrix, O(1) lookups, optimal opener |
+| `wordle_solver.py` | Solver — precomputed pattern matrix, ranking weighted by `word_priors.csv` |
 | `flask_app.py` | Flask server — Telegram bot + REST API, imports from `wordle_solver` |
 
 ### How it works
@@ -41,9 +41,9 @@ This is a Wordle solver with a Telegram bot and REST API, deployed on PythonAnyw
 
 **`wordle_solver.py`** imports core primitives from `wordle_fast.py` and adds:
 - `PatternMatrix` — the full 13,033×13,033 matrix split into 2 compressed `.npz` chunks (~37 MB each). Loaded once and shared globally.
-- `FastWordleSolverV2` — O(1) pattern lookups via `matrix[guess_idx]` instead of computing scores. Uses **min-max ranking**: sorts guesses by smallest worst-case bucket first, then answer preference, then entropy.
-- `WordleV3` — session wrapper. Uses precomputed optimal opener (SERAI) instead of hardcoded "raise".
-- `init_global_matrix()` — call once at startup; loads matrix from disk and precomputes the optimal first guess.
+- `FastWordleSolverV2` — O(1) pattern lookups via `matrix[guess_idx]` instead of computing scores. Ranks guesses by chance of winning now plus information gained, weighting words by `word_priors.csv`.
+- `WordleV3` — session wrapper. Opens with SLATE. `hard_mode` limits hints to possible answers.
+- `init_global_matrix()` — call once at startup; loads matrix from disk.
 
 ### Pattern matrix
 

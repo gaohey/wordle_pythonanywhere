@@ -1,6 +1,6 @@
 # Wordle Solver Bot & API
 
-An optimized Wordle solver with a Telegram bot interface and REST API, deployable on PythonAnywhere. Uses a precomputed pattern matrix with **min-max ranking** to deliver hints in milliseconds.
+An optimized Wordle solver with a Telegram bot interface and REST API, deployable on PythonAnywhere. Uses a precomputed pattern matrix and **likelihood-weighted ranking** to deliver hints in milliseconds.
 
 ---
 
@@ -8,7 +8,7 @@ An optimized Wordle solver with a Telegram bot interface and REST API, deployabl
 
 - **Telegram Bot** (`flask_app.py`): Play Wordle or get solving hints via Telegram commands (`/wordle`, `/solver`, `/hint`, `/rollback`).
 - **REST API** (`/get-hint/<guessAndScore>`): Returns the optimal next guess given a history of guesses and scores — designed for a Chrome extension frontend.
-- **Solver Engine**: Uses min-max optimization (minimize the worst-case remaining group size) to find the best guess at each step. The full 13,033 × 13,033 pattern matrix is precomputed once and loaded at server startup for O(1) pattern lookups.
+- **Solver Engine**: Weighs each word by how likely it is to be a Wordle answer, then picks the guess with the best mix of winning now and narrowing the field. The full 13,033 × 13,033 pattern matrix is precomputed once and loaded at server startup for O(1) pattern lookups.
 
 ---
 
@@ -21,15 +21,16 @@ The low-level scoring engine. Converts words to integer matrices and scores one 
 - Index-based answer space filtering (boolean masks on integer arrays, no DataFrame copies)
 - Word list loading and validation
 
-### `wordle_solver.py` — Min-Max Solver (latest)
+### `wordle_solver.py` — Likelihood-Weighted Solver (latest)
 
 Built on `wordle_fast.py`'s core engine. Key features:
 - **Precomputed pattern matrix**: 13,033 × 13,033 stored as 2 compressed `.npz` chunks (~37 MB each), loaded into RAM at startup and shared across all user sessions
-- **Min-max ranking**: Picks the guess that minimizes the largest remaining candidate group, directly bounding worst-case performance to ≤6 moves for 98.24% of words
-- **Optimal opener**: Precomputes the best first guess (SERAI) at startup using min-max over the full dictionary
+- **Word likelihood**: `word_priors.csv` says how likely each word is to be an answer, so DOZEN comes before DOVEN and DOYEN
+- **Splitter guesses**: may suggest a familiar word that cannot be the answer when it separates look-alikes (`?hard=1` turns this off)
+- **Opener**: SLATE
 - **O(1) pattern lookups**: `matrix[guess_idx]` instead of computing scores on the fly
 
-Result: 230 failures out of 13,033 words (1.76%), all on obscure/non-corpus words.
+Result: at most 2 losses in 2,012 real NYT puzzles per opener; see `analysis/prior_results.md`.
 
 ---
 
@@ -38,7 +39,10 @@ Result: 230 failures out of 13,033 words (1.76%), all on obscure/non-corpus word
 ```
 wordle_api/
 ├── wordle_fast.py              # Core scoring engine (vectorized NumPy)
-├── wordle_solver.py            # Min-max solver with precomputed matrix
+├── wordle_solver.py            # Likelihood-weighted solver with precomputed matrix
+├── word_priors.csv             # How likely each word is to be an answer (required)
+├── build_word_priors.py        # Regenerates word_priors.csv (offline, needs wordfreq)
+├── replay_history.py           # Replays past NYT answers, locally or against the live API
 ├── flask_app.py                # Flask app + Telegram bot (uses wordle_solver)
 ├── build_pattern_matrix.py     # One-time script to build .npz chunks
 ├── pattern_matrix_chunk0.npz   # Precomputed matrix — rows 0–6516
@@ -122,6 +126,7 @@ wordle_api/
 ├── flask_app.py
 ├── build_pattern_matrix.py
 ├── validated__words.csv
+├── word_priors.csv
 ├── pattern_matrix_chunk0.npz  (if already built)
 ├── pattern_matrix_chunk1.npz  (if already built)
 └── pattern_matrix_meta.npz    (if already built)
@@ -185,10 +190,7 @@ Click the **Reload** button on the Web tab. The first reload takes ~10 seconds (
 | Full game solve (6 turns) | ~0.2 seconds total |
 | New user session creation | instant (shared matrix) |
 
-Solver accuracy (tested against all 13,033 words):
-- **98.24%** solved in ≤6 moves (230 failures, all on obscure/rare words)
-- Average solve: ~4.2 moves
-- Optimal opener: SERAI (worst-case bucket: 714)
+Solver accuracy: see `analysis/prior_results.md`.
 
 ---
 
@@ -206,11 +208,10 @@ PATTERN_WEIGHTS = [81, 27, 9, 3, 1]
 # "21012" → 2×81 + 1×27 + 0×9 + 1×3 + 2×1 = 194
 ```
 
-### Min-Max Ranking
+### Ranking
 
-The solver ranks guesses by three criteria in order:
-1. **Smallest worst-case bucket** — minimizes the maximum remaining group after the guess
-2. **Possible answer preference** — biases toward guesses that could be the actual answer
-3. **Entropy** — tiebreaker using expected information gain
+- **Guesses 2-4**: chance of winning now + 0.2 x expected bits of information
+- **Guess 5**: chance of winning by guess 6
+- **Guess 6**: the most likely word
 
-This contrasts with pure entropy minimization, which optimizes the average case but doesn't bound the worst case. Min-max directly reduces the number of 7-move failures.
+Ties go to the more common English word.

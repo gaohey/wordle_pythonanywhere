@@ -1,7 +1,7 @@
 """
 flask_app.py — Wordle Solver Telegram Bot & API
 
-Uses wordle_solver (min-max ranking) with a precomputed pattern matrix.
+Uses wordle_solver (likelihood-weighted ranking) with a precomputed pattern matrix.
 The matrix is loaded ONCE at server startup and shared across all users.
 All hint requests are near-instant (< 200ms).
 
@@ -12,6 +12,7 @@ USAGE:
 
 from __future__ import annotations
 
+import re
 import sys
 import traceback
 
@@ -55,11 +56,10 @@ app = Flask(__name__)
 
 # ---------------------------------------------------------------------------
 # Initialize the global pattern matrix ONCE at import time.
-# Loads precomputed matrix from disk and precomputes the optimal first guess
-# using min-max ranking. On first run, builds the matrix (~60-90s one-time).
+# Loads precomputed matrix from disk. On first run, builds the matrix (~60-90s one-time).
 # Subsequent runs: loads from cached .npz chunks (~1-2s).
 # ---------------------------------------------------------------------------
-print("Initializing global pattern matrix (min-max)...")
+print("Initializing global pattern matrix...")
 init_global_matrix()
 print("Pattern matrix ready.")
 
@@ -389,57 +389,65 @@ def index():
     return "<h1>hi, this is my Telegram Wordle solver bot and API for the Chrome Extension!</h1>"
 
 
-@app.route("/get-hint/<guessAndScore>")
-def genhint(guessAndScore: str):
-    gSDict = {i[:5]: i[5:] for i in guessAndScore.split("-")}
+def replay(guessAndScore: str) -> tuple[WordleV3, list[tuple[str, str]], list[int]]:
+    """Rebuild a game from "raise00001-toled02021"; ValueError if malformed."""
+    turns = [(i[:5].lower(), i[5:]) for i in guessAndScore.split("-")]
+    for guess, score in turns:
+        if not re.fullmatch("[a-z]{5}", guess) or not re.fullmatch("[012]{5}", score):
+            raise ValueError("expected five letters then five digits (0-2) per guess")
 
     session = create_session()
-
-    for guess, score in gSDict.items():
+    # ?hard=1 limits hints to words that could be the answer
+    session.hard_mode = request.args.get("hard") == "1"
+    progress = []
+    for guess, score in turns:
         session.getGuess(guess)
-        session.getScore(score)
+        # The score comes from the player. session.getScore() would re-score it
+        # against this session's random answer and always record "00000".
+        session.scores.append(score)
         session.updateChoices(guess, score)
+        progress.append(len(session.choiceSpace))
+    return session, turns, progress
 
-    if len(session.choiceSpace) > 0:
-        hint = session.genHintOptimal()
-    else:
-        return jsonify({
-            "hint": "sth is wrong; either typo or the word doesn exist",
-        }), 300
+
+def no_match():
+    return jsonify({
+        "hint": "sth is wrong; either typo or the word doesn exist",
+    }), 300
+
+
+@app.route("/get-hint/<guessAndScore>")
+def genhint(guessAndScore: str):
+    try:
+        session, turns, progress = replay(guessAndScore)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    if not progress[-1]:
+        return no_match()
 
     return jsonify({
-        "hint": hint,
-        "possible_choices": len(session.choiceSpace),
-        "guess_and_score": gSDict,
+        "hint": session.genHintOptimal(),
+        "possible_choices": progress[-1],
+        "guess_and_score": dict(turns),
     }), 200
 
 
 @app.route("/get-hint-multi/<guessAndScore>")
 def genNhint(guessAndScore: str):
-    gSDict = {i[:5]: i[5:] for i in guessAndScore.split("-")}
+    try:
+        session, turns, progress = replay(guessAndScore)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+    if not progress[-1]:
+        return no_match()
 
-    session = create_session()
-    guess_progress = []
-
-    for guess, score in gSDict.items():
-        session.getGuess(guess)
-        session.getScore(score)
-        session.updateChoices(guess, score)
-        guess_progress.append(len(session.choiceSpace))
-
-    if len(session.choiceSpace) > 0:
-        hint = session.genNHintOptimal(n=5)
-    else:
-        return jsonify({
-            "hint": "sth is wrong; either typo or the word doesn exist",
-        }), 300
-
+    hint = session.genNHintOptimal(n=5)
     return jsonify({
         "hint": hint[0],
-        "possible_choices": len(session.choiceSpace),
-        "guess_and_score": gSDict,
+        "possible_choices": progress[-1],
+        "guess_and_score": dict(turns),
         "top_hints": hint,
-        "progress_tracker": guess_progress,
+        "progress_tracker": progress,
     }), 200
 
 

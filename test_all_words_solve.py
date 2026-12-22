@@ -1,7 +1,7 @@
 """
 Test solver against ALL words in validated__words.csv as potential answers.
 Checks: can each word be solved in ≤ 6 guesses?
-Uses wordle_solver (min-max + precomputed matrix).
+Uses wordle_solver (likelihood-weighted + precomputed matrix).
 """
 from __future__ import annotations
 

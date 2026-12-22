@@ -1,13 +1,8 @@
 ###############################################################################
-# wordle_solver.py - Min-Max Wordle Solver with Precomputed Pattern Matrix
+# wordle_solver.py - Wordle Solver with Precomputed Pattern Matrix
 #
-# Uses MIN-MAX optimization to rank guesses:
-#   - Primary sort: smallest worst-case remaining group
-#   - Secondary: prefer possible answers
-#   - Tertiary: entropy (tiebreaker when worst-case is tied)
-#
-# Precomputes the optimal first guess (SERAI) during init_global_matrix()
-# instead of hardcoding a fixed opener.
+# Ranks guesses by chance of winning now plus information gained, weighting
+# each word by how likely it is to be a Wordle answer (word_priors.csv).
 #
 # FILE STRUCTURE:
 #   PatternMatrix       — loads/serves the precomputed matrix from disk chunks
@@ -49,6 +44,26 @@ from wordle_fast import (
 CHUNK_FMT = "pattern_matrix_chunk{}.npz"
 META_FILENAME = "pattern_matrix_meta.npz"
 NUM_CHUNKS = 2
+
+PRIORS_PATH = Path(__file__).resolve().parent / "word_priors.csv"
+INFO_WEIGHT = 0.2  # value of one bit of information vs. certainty of winning now
+FAMILIAR_ZIPF = 3.0  # non-candidate guesses must be at least this common
+RANK_CHUNK = 1024  # guesses scored per batch; bounds memory use
+
+_priors: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _priors_for(words: list[str]) -> tuple[np.ndarray, np.ndarray]:
+    """(answer weight, zipf frequency) for each word, in matrix order."""
+    global _priors
+    if _priors is None:
+        table = pd.read_csv(PRIORS_PATH, keep_default_na=False).set_index("word")
+        table = table.reindex(words)
+        _priors = (
+            table["weight"].fillna(1e-4).to_numpy(dtype=float),
+            table["zipf"].fillna(0.0).to_numpy(dtype=float),
+        )
+    return _priors
 
 
 class PatternMatrix:
@@ -136,6 +151,11 @@ class PatternMatrix:
     def get_patterns_for_word(self, word: str) -> np.ndarray:
         if self._word_to_index is None:
             self._build_index()
+        if word not in self._word_to_index:
+            # NYT accepts some guesses our dictionary lacks: score them directly.
+            return _pattern_codes_for_guess(
+                _words_to_matrix([word])[0], _words_to_matrix(self.words)
+            )
         return self.matrix[self._word_to_index[word]]
 
     def guess_index(self, word: str) -> int:
@@ -145,16 +165,14 @@ class PatternMatrix:
 
 
 # ---------------------------------------------------------------------------
-# FastWordleSolverV2 — O(1) pattern lookups with min-max ranking
+# FastWordleSolverV2 — O(1) pattern lookups
 # ---------------------------------------------------------------------------
 
 @dataclass
 class FastWordleSolverV2:
-    """Optimized solver using precomputed PatternMatrix with min-max ranking.
+    """Optimized solver using precomputed PatternMatrix with likelihood-weighted ranking.
 
-    rank_guesses() sorts by smallest worst-case bucket first instead of
-    expected information gain. This directly minimizes the maximum number
-    of guesses needed.
+    rank_guesses() weighs each word by how likely it is to be a Wordle answer.
     """
 
     pattern_matrix: PatternMatrix
@@ -186,18 +204,16 @@ class FastWordleSolverV2:
         return self.pattern_matrix.get_patterns(guess_index)
 
     def update_choices(self, guess: str, score: str) -> list[str]:
-        guess_idx = self.pattern_matrix.guess_index(guess.lower())
         score_code = encode_score(score)
-        guess_patterns = self.pattern_codes(guess_idx)
+        guess_patterns = self.pattern_matrix.get_patterns_for_word(guess.lower())
         self.answer_indices = self.answer_indices[
             guess_patterns[self.answer_indices] == score_code
         ]
         return self.answer_space
 
     def see_next_choices(self, guess: str, score: str) -> list[str]:
-        guess_idx = self.pattern_matrix.guess_index(guess.lower())
         score_code = encode_score(score)
-        guess_patterns = self.pattern_codes(guess_idx)
+        guess_patterns = self.pattern_matrix.get_patterns_for_word(guess.lower())
         next_indices = self.answer_indices[
             guess_patterns[self.answer_indices] == score_code
         ]
@@ -214,60 +230,74 @@ class FastWordleSolverV2:
         n: int = 5,
         *,
         allow_all_guesses: bool = True,
-        prefer_possible_answer: bool = True,
+        turn: int = 2,
     ) -> list[tuple[str, int, float]]:
-        """Rank the top-N guesses by min-max.
+        """Rank the top-N guesses for guess number `turn` (1-6).
 
-        Primary sort: smallest worst-case bucket (minimize max remaining).
-        Secondary: prefer possible answers.
-        Tertiary: lower entropy (tiebreaker).
+        Every remaining word is weighted by how likely it is to be a Wordle
+        answer (word_priors.csv), so DOZEN outranks DOVEN and DOYEN.
 
-        Returns list of (word, worst_bucket_size, entropy_impact).
+        turn 1-4: chance of winning now + INFO_WEIGHT * expected bits learned
+        turn 5:   chance of winning by guess 6
+        turn 6:   most likely word
+
+        Returns list of (word, worst_bucket_size, score); higher score = better.
         """
-        if len(self.answer_indices) == 0:
+        candidates = self.answer_indices
+        if len(candidates) == 0:
             return []
+        if len(candidates) == 1:
+            return [(self._answer_words[int(candidates[0])], 1, 1.0)]
 
-        if len(self.answer_indices) == 1:
-            answer = self._answer_words[int(self.answer_indices[0])]
-            return [(answer, 1, 0.0)]
+        words = self.pattern_matrix.words
+        weight, zipf = _priors_for(words)
+        # Candidates are positions in _answer_words; the matrix has its own index.
+        cols = np.array(
+            [self.pattern_matrix.guess_index(self._answer_words[i]) for i in candidates]
+        )
+        p = weight[cols] / weight[cols].sum()
+        win_now = np.zeros(len(words))
+        win_now[cols] = p
 
+        # Skip near-impossible candidates (DENET) while likelier ones remain.
+        guesses = cols[weight[cols] >= 0.001 * weight[cols].max()]
         if allow_all_guesses:
-            guess_indices: Iterable[int] = range(self.pattern_matrix.num_words)
-        else:
-            guess_indices = (
-                self.pattern_matrix.guess_index(self._answer_words[idx])
-                for idx in self.answer_indices
-            )
+            # A guess that can't be the answer is still useful for splitting
+            # look-alikes, but only suggest ones a person would recognise.
+            guesses = np.union1d(guesses, np.flatnonzero(zipf >= FAMILIAR_ZIPF))
+        score = np.empty(len(guesses))
+        worst = np.empty(len(guesses), dtype=np.int64)
+        for start in range(0, len(guesses), RANK_CHUNK):
+            rows = guesses[start:start + RANK_CHUNK]
+            patterns = self.pattern_matrix.matrix[np.ix_(rows, cols)]
+            size = len(rows) * PATTERN_COUNT
+            bucket = (
+                patterns + np.arange(len(rows), dtype=np.int32)[:, None] * PATTERN_COUNT
+            ).ravel()
+            shape = (len(rows), PATTERN_COUNT)
+            counts = np.bincount(bucket, minlength=size).reshape(shape)
+            bucket_p = np.tile(p, len(rows))
+            if turn >= 6:
+                value = win_now[rows]
+            elif turn == 5:
+                best = np.zeros(size)
+                np.maximum.at(best, bucket, bucket_p)
+                value = best.reshape(shape).sum(axis=1) + 0.01 * win_now[rows]
+            else:
+                mass = np.bincount(bucket, weights=bucket_p, minlength=size).reshape(shape)
+                bits = -(mass * np.log2(np.where(mass > 0, mass, 1.0))).sum(axis=1)
+                value = win_now[rows] + INFO_WEIGHT * bits
+            score[start:start + RANK_CHUNK] = value
+            worst[start:start + RANK_CHUNK] = counts.max(axis=1)
 
-        all_words = self.pattern_matrix.words
-        answer_set = set(self.answer_space)
-        ranked: list[tuple[int, int, float, str]] = []
+        # Rounding keeps float noise from overriding the common-word tiebreak.
+        order = np.lexsort((-zipf[guesses], -np.round(score, 9)))[:n]
+        return [(words[guesses[i]], int(worst[i]), float(score[i])) for i in order]
 
-        for guess_index in guess_indices:
-            active_patterns = self.pattern_codes(guess_index)[self.answer_indices]
-            counts = np.bincount(active_patterns, minlength=PATTERN_COUNT)
-            nonzero_counts = counts[counts > 0]
-            impact = float(
-                np.sum(nonzero_counts * np.log2(nonzero_counts))
-                / len(active_patterns)
-            )
-            worst_bucket = int(nonzero_counts.max())
-            guess_word = all_words[guess_index]
-            answer_penalty = (
-                0
-                if not prefer_possible_answer or guess_word in answer_set
-                else 1
-            )
-            ranked.append((worst_bucket, answer_penalty, impact, guess_word))
-
-        ranked.sort()
-        return [
-            (word, worst_bucket, impact)
-            for worst_bucket, _, impact, word in ranked[:n]
-        ]
-
-    def best_guess(self, *, allow_all_guesses: bool = True) -> str:
-        return self.rank_guesses(1, allow_all_guesses=allow_all_guesses)[0][0]
+    def best_guess(self, *, allow_all_guesses: bool = True, turn: int = 2) -> str:
+        return self.rank_guesses(
+            1, allow_all_guesses=allow_all_guesses, turn=turn
+        )[0][0]
 
 
 # ---------------------------------------------------------------------------
@@ -275,7 +305,7 @@ class FastWordleSolverV2:
 # ---------------------------------------------------------------------------
 
 class WordleV3:
-    """Wordle solver session using min-max ranking.
+    """Wordle solver session using likelihood-weighted ranking.
 
     Same public API as previous versions:
         getGuess(), getScore(), updateChoices(), seeNextChoices()
@@ -294,6 +324,7 @@ class WordleV3:
         self.answer = self.allWords.words.sample(1).values[0]
         self.hint = _optimal_opener
         self.mode = "WORDLE"
+        self.hard_mode = False  # True: only suggest words that could be the answer
         self._pattern_matrix = pattern_matrix
         self._solver = FastWordleSolverV2(
             pattern_matrix=pattern_matrix,
@@ -375,18 +406,18 @@ class WordleV3:
         if len(self.guess) == 0:
             return self.hint
         self._sync_solver_to_choice_space()
-        allow_all = sum(int(v) for v in self.scores[-1]) >= 5
-        self.hint = self._solver.best_guess(allow_all_guesses=allow_all)
+        self.hint = self._solver.best_guess(
+            allow_all_guesses=not self.hard_mode, turn=len(self.guess) + 1
+        )
         return self.hint
 
     def genNHintOptimal(self, n: int = 5) -> list[str] | str:
         if len(self.guess) == 0:
             return self.hint
         self._sync_solver_to_choice_space()
-        allow_all = sum(int(v) for v in self.scores[-1]) >= 5
         self.hint = [
             word for word, _, _ in self._solver.rank_guesses(
-                n, allow_all_guesses=allow_all
+                n, allow_all_guesses=not self.hard_mode, turn=len(self.guess) + 1
             )
         ]
         return self.hint
@@ -466,7 +497,7 @@ def genBestNGuess(wordList: pd.DataFrame, n: int = 1) -> list[str] | str:
 # ---------------------------------------------------------------------------
 
 _global_pattern_matrix: PatternMatrix | None = None
-_optimal_opener: str = "serai"  # recomputed in init_global_matrix()
+_optimal_opener: str = "slate"  # best of those benchmarked, see analysis/prior_results.md
 
 
 def _get_global_matrix() -> PatternMatrix:
@@ -478,14 +509,8 @@ def _get_global_matrix() -> PatternMatrix:
 
 
 def get_optimal_opener() -> str:
-    """Return the precomputed optimal first guess (min-max over full dict)."""
+    """Return the first guess."""
     return _optimal_opener
-
-
-def _compute_optimal_opener(pm: PatternMatrix) -> str:
-    """Compute the best first guess using min-max over the full word list."""
-    solver = FastWordleSolverV2(pattern_matrix=pm, answer_words=pm.words)
-    return solver.best_guess(allow_all_guesses=True)
 
 
 def init_global_matrix(
@@ -495,14 +520,12 @@ def init_global_matrix(
 ) -> PatternMatrix:
     """Initialize the global pattern matrix (call once at server startup).
 
-    Loads the precomputed matrix from disk and precomputes the optimal
-    first guess using min-max ranking.
+    Loads the precomputed matrix from disk.
     """
-    global _global_pattern_matrix, _optimal_opener
+    global _global_pattern_matrix
     pm = PatternMatrix(words=words, matrix_dir=matrix_dir)
     pm.ensure_built(force=force_rebuild)
     _global_pattern_matrix = pm
-    _optimal_opener = _compute_optimal_opener(pm)
     return pm
 
 
